@@ -1,0 +1,239 @@
+---
+title: "neural_network_algorithm"
+format: html
+editor: visual
+---
+
+## Neural Network
+
+```{r}
+invisible(lapply(c("tidyverse", "class", "MASS", "nnet"), library, character.only=TRUE))
+```
+
+```{r}
+forestry.all <- suppressMessages(invisible(read_csv(file = "01_EDA/data/Urban_Forestry_Street_Trees.csv", col_select = c(-36,-37,-40))))
+```
+
+### Dictionary
+
+```{r}
+dictionary <- read_csv("01_EDA/data/forest_dictionary.csv")
+```
+
+```{r}
+cleantheforest <- function(data) {
+  data <- data[c(-109328,-206288,-160226),]
+  data |> mutate(MIN_CROWN_BASE = ifelse(MIN_CROWN_BASE < 0,0,MIN_CROWN_BASE)) -> data
+  return(data)
+}
+# Minimum Crown Base cannot be negative. This is an artifact from approximations done by lidar.
+# The best guess here is to treat the negative values as zeroes though this may introduce bias.
+
+cleantheforest(forestry.all) -> cleaned.forest
+
+cleaned.forest |> dplyr::select(CONDITION, DBH, MBG_WIDTH, MBG_LENGTH, TBOX_L, TBOX_W, MAX_CROWN_HEIGHT, MAX_MEAN, MIN_CROWN_BASE, DTM_MEAN, PERIM) |> drop_na() |> relocate(CONDITION) -> forestry.droppednas
+```
+
+```{r}
+features <- c("DBH", "MBG_WIDTH", "MBG_LENGTH", "TBOX_L", "TBOX_W",
+              "MAX_CROWN_HEIGHT", "MAX_MEAN", "MIN_CROWN_BASE",
+              "DTM_MEAN", "PERIM")
+
+condition.levels <- c("Dead", "Poor", "Fair", "Good", "Excellent")
+
+forestry.model <- forestry.droppednas |>
+  mutate(CONDITION = str_to_title(str_trim(CONDITION))) |>  # tidy up spelling
+  filter(CONDITION %in% condition.levels) |>                # keep the 5 classes
+  mutate(CONDITION = factor(CONDITION, levels = condition.levels),
+         id = row_number())
+
+count(forestry.model, CONDITION) |> mutate(percent = 100 * n / sum(n))
+```
+
+Baseline accuracy metric (if all trees were assigned 'Good') is 74.5%.
+
+## Splitting Data
+
+```{r}
+set.seed(426)
+
+train <- forestry.model |>
+  group_by(CONDITION) |>
+  slice_sample(prop = 0.7) |>
+  ungroup()
+
+test <- forestry.model |> anti_join(train, by = "id")
+
+train <- train |> dplyr::select(-id)
+test  <- test  |> dplyr::select(-id)
+```
+
+### Scaling Data
+
+```{r}
+train.means <- sapply(train[features], mean)
+train.sds   <- sapply(train[features], sd)
+
+scale_features <- function(data) {
+  data[features] <- as.data.frame(
+    scale(data[features], center = train.means, scale = train.sds))
+  data
+}
+
+train.scaled <- scale_features(train)
+test.scaled  <- scale_features(test)
+
+summary(train.scaled)
+```
+
+## Training Neural network
+
+```{r}
+set.seed(426)
+
+fit <- nnet(CONDITION ~ ., data = train.scaled,
+            size    = 5,     # hidden neurons
+            decay   = 0.01,  # penalty on large weights
+            maxit   = 300,   # maximum training iterations
+            MaxNWts = 1000)  # maximum number of weights allowed
+```
+
+```{r}
+pred <- factor(predict(fit, test.scaled, type = "class"),
+               levels = condition.levels)
+
+cm <- table(Actual = test.scaled$CONDITION, Predicted = pred)
+cm
+
+accuracy <- sum(diag(cm)) / sum(cm)
+baseline <- mean(test.scaled$CONDITION == "Good")
+recall   <- diag(cm) / rowSums(cm)
+
+round(c(accuracy = accuracy, baseline = baseline,
+        balanced_accuracy = mean(recall)), 3)
+round(recall, 3)
+```
+
+## Tuning Model
+
+```{r}
+# Split the training data again: 70% to train
+set.seed(426)
+fit.rows <- train.scaled |>
+  mutate(row = row_number()) |>
+  group_by(CONDITION) |>
+  slice_sample(prop = 0.7) |>
+  pull(row)
+
+fit.set   <- train.scaled[fit.rows, ]
+valid.set <- train.scaled[-fit.rows, ]
+
+# power: 0 = no weighting, 0.5 = moderate, 1 = fully balanced
+run_model <- function(power, size = 5, decay = 0.01) {
+  class.n <- table(fit.set$CONDITION)
+  w <- as.numeric((1 / class.n)^power)[as.integer(fit.set$CONDITION)]
+  w <- w / mean(w)
+  set.seed(426)
+  nnet(CONDITION ~ ., data = fit.set, weights = w,
+       size = size, decay = decay, maxit = 500,
+       MaxNWts = 1000, trace = FALSE)
+}
+
+score <- function(model, data) {
+  pred <- factor(predict(model, data, type = "class"),
+                 levels = condition.levels)
+  cm <- table(data$CONDITION, pred)
+  recall <- diag(cm) / rowSums(cm)
+  c(accuracy = mean(pred == data$CONDITION),
+    balanced = mean(recall), recall)
+}
+
+results <- sapply(c(none = 0, moderate = 0.5, full = 1),
+                  function(p) score(run_model(p), valid.set))
+round(results, 3)
+```
+
+## Tuning with K-fold
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+```
+
+```{r}
+set.seed(426)
+tune.set <- train |>
+  group_by(CONDITION) |>
+  slice_sample(prop = 0.2) |>
+  ungroup()
+
+k <- 3
+fold.id <- ave(seq_len(nrow(tune.set)), tune.set$CONDITION,
+               FUN = function(i) sample(rep_len(1:k, length(i))))
+
+grid <- expand.grid(size = c(3, 5, 10), decay = c(0.01, 0.1))
+grid$balanced <- NA
+grid$sd <- NA
+
+cv_score <- function(size, decay) {
+  scores <- sapply(1:k, function(f) {
+    tr <- tune.set[fold.id != f, ]
+    va <- tune.set[fold.id == f, ]
+    
+    # scale using only the training folds
+    m <- sapply(tr[features], mean)
+    s <- sapply(tr[features], sd)
+    tr[features] <- as.data.frame(scale(tr[features], center = m, scale = s))
+    va[features] <- as.data.frame(scale(va[features], center = m, scale = s))
+    
+    # full class weights
+    n <- table(tr$CONDITION)
+    w <- as.numeric(1 / n)[as.integer(tr$CONDITION)]
+    w <- w / mean(w)
+    
+    set.seed(426)
+    model <- nnet(CONDITION ~ ., data = tr, weights = w,
+                  size = size, decay = decay,
+                  maxit = 200, MaxNWts = 1000, trace = FALSE)
+    score(model, va)["balanced"]
+  })
+  c(mean(scores), sd(scores))
+}
+
+for (i in seq_len(nrow(grid))) {
+  out <- cv_score(grid$size[i], grid$decay[i])
+  grid$balanced[i] <- out[1]
+  grid$sd[i] <- out[2]
+  print(grid[i, ])                    # shows progress
+  write.csv(grid, "cv_results.csv")   # saves as it goes
+  gc()                                # frees unused memory
+}
+
+grid <- grid[order(-grid$balanced), ]
+best <- grid[1, ]
+grid
+```
+
+```{r}
+class.n <- table(train.scaled$CONDITION)
+w <- as.numeric(1 / class.n)[as.integer(train.scaled$CONDITION)]
+w <- w / mean(w)
+
+set.seed(123)
+final <- nnet(CONDITION ~ ., data = train.scaled, weights = w,
+              size = best$size, decay = best$decay,
+              maxit = 500, MaxNWts = 1000, trace = FALSE)
+
+round(score(final, test.scaled), 3)
+
+table(Actual = test.scaled$CONDITION,
+      Predicted = factor(predict(final, test.scaled, type = "class"),
+                         levels = condition.levels))
+```
